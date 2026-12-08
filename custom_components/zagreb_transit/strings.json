@@ -25,6 +25,7 @@
         "data": {
           "update_interval": "Coordinator update interval (seconds)",
           "realtime_interval": "Realtime refresh interval (seconds)",
+          "vehicle_interval": "Vehicle positions refresh (seconds, 0 = off)",
           "static_refresh_hours": "Static feed refresh interval (hours)",
           "default_window_minutes": "Default station board window (minutes)",
           "notifications_enabled": "Enable persistent notifications"

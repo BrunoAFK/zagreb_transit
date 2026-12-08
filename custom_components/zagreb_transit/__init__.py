@@ -6,19 +6,21 @@ import logging
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.helpers import config_validation as cv
 
 from .const import (
     DOMAIN,
     PLATFORMS,
     SERVICE_ADD_WATCH,
+    SERVICE_DEPARTURES,
     SERVICE_DUPLICATE_WATCH,
     SERVICE_FORCE_SELECT_FEED,
     SERVICE_REMOVE_WATCH,
     SERVICE_REBUILD_INDEXES,
     SERVICE_REFRESH_REALTIME,
     SERVICE_REFRESH_STATIC,
+    SERVICE_SEARCH_STOPS,
     SERVICE_UPDATE_WATCH,
     SERVICE_VALIDATE_ACTIVE_FEED,
     WATCH_TYPE_DEPARTURE,
@@ -43,6 +45,23 @@ SERVICE_UPDATE_WATCH_SCHEMA = vol.Schema(
         vol.Optional("name"): cv.string,
         vol.Optional("enabled"): cv.boolean,
         vol.Optional("config"): dict,
+    }
+)
+SERVICE_DEPARTURES_SCHEMA = vol.Schema(
+    {
+        vol.Optional("latitude"): vol.Coerce(float),
+        vol.Optional("longitude"): vol.Coerce(float),
+        vol.Optional("radius", default=400): vol.All(vol.Coerce(int), vol.Range(min=50, max=1500)),
+        vol.Optional("stop"): cv.string,
+        vol.Optional("window_minutes", default=60): vol.All(vol.Coerce(int), vol.Range(min=5, max=180)),
+        vol.Optional("max_stops", default=4): vol.All(vol.Coerce(int), vol.Range(min=1, max=12)),
+        vol.Optional("limit_per_stop", default=12): vol.All(vol.Coerce(int), vol.Range(min=1, max=40)),
+    }
+)
+SERVICE_SEARCH_STOPS_SCHEMA = vol.Schema(
+    {
+        vol.Required("query"): cv.string,
+        vol.Optional("limit", default=10): vol.All(vol.Coerce(int), vol.Range(min=1, max=30)),
     }
 )
 SERVICE_REMOVE_WATCH_SCHEMA = vol.Schema({vol.Required("watch_id"): cv.string})
@@ -124,6 +143,20 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         handle_remove_watch,
         schema=SERVICE_REMOVE_WATCH_SCHEMA,
     )
+    async def handle_departures(call: ServiceCall) -> ServiceResponse:
+        return await _with_coordinator(call, "svc_departures") or {"stops": []}
+
+    async def handle_search_stops(call: ServiceCall) -> ServiceResponse:
+        return await _with_coordinator(call, "svc_search_stops") or {"stops": []}
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_DEPARTURES, handle_departures,
+        schema=SERVICE_DEPARTURES_SCHEMA, supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_SEARCH_STOPS, handle_search_stops,
+        schema=SERVICE_SEARCH_STOPS_SCHEMA, supports_response=SupportsResponse.ONLY,
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_DUPLICATE_WATCH,
@@ -143,6 +176,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.async_start_vehicle_tracking()
     return True
 
 

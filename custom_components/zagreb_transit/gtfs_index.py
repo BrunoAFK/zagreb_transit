@@ -10,6 +10,7 @@ import io
 import math
 import logging
 from typing import Any
+import unicodedata
 import zipfile
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,6 +49,9 @@ class GtfsIndex:
         self.stop_times_by_trip: dict[str, list[StopTime]] = defaultdict(list)
         self.trips_by_route: dict[str, list[str]] = defaultdict(list)
         self.departures_by_stop: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        self.stop_modes: dict[str, set[str]] = defaultdict(set)
+        # platforms where at least one trip does not end, so someone can board there
+        self.boarding_stops: set[str] = set()
         self.calendar: dict[str, dict[str, str]] = {}
         self.calendar_dates: dict[str, list[tuple[str, str]]] = defaultdict(list)
         self._active_services_cache: dict = {}
@@ -485,6 +489,49 @@ class GtfsIndex:
                 )
         return out
 
+    def stop_mode(self, stop_id: str) -> str:
+        """'t' tram, 'b' bus, 'tb' both, '' unknown."""
+        modes = self.stop_modes.get(stop_id, set())
+        return ("t" if "tram" in modes else "") + ("b" if "bus" in modes else "")
+
+    def stops_near(self, lat: float, lon: float, radius_meters: float) -> list[tuple[str, float]]:
+        """Stop ids within the radius, nearest first."""
+        out = []
+        for stop_id, coords in self.stop_coords.items():
+            if stop_id not in self.boarding_stops:
+                continue  # parent stations and arrival-only platforms: nobody boards there
+            distance = _haversine_m(lat, lon, coords[0], coords[1])
+            if distance <= radius_meters:
+                out.append((stop_id, distance))
+        out.sort(key=lambda item: item[1])
+        return out
+
+    def stop_ids_for_name(self, name: str) -> list[str]:
+        """All platforms whose name matches exactly (accents and case ignored)."""
+        key = _fold(name)
+        return [sid for sid, n in self.stops.items() if _fold(n) == key and sid in self.boarding_stops]
+
+    def search_stop_names(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Stop names (platforms merged) containing the query; names that start with it first."""
+        q = _fold(query)
+        if len(q) < 2:
+            return []
+        found: dict[str, dict[str, Any]] = {}
+        for sid, name in self.stops.items():
+            f = _fold(name)
+            if q not in f or sid not in self.boarding_stops:
+                continue
+            row = found.get(name)
+            if row is None:
+                lat, lon = self.stop_coords.get(sid, (None, None))
+                row = found[name] = {"n": name, "la": lat, "lo": lon, "m": "", "_s": 0 if f.startswith(q) else 1}
+            m = self.stop_mode(sid)
+            row["m"] = "".join(x for x in "tb" if x in row["m"] or x in m)
+        rows = sorted(found.values(), key=lambda r: (r["_s"], r["n"]))[:limit]
+        for r in rows:
+            r.pop("_s", None)
+        return rows
+
     def _time_for_service_day(self, service_day, value_secs: int) -> datetime:
         return datetime.combine(service_day, datetime.min.time()) + timedelta(seconds=value_secs)
 
@@ -589,10 +636,24 @@ class GtfsIndex:
             for trip_id, items in self.stop_times_by_trip.items():
                 items.sort(key=lambda item: item.stop_sequence)
                 self.stop_times_by_trip[trip_id] = items
+                # every stop but the trip's last one is a boarding stop (arrival-only platforms never are)
+                for st in items[:-1]:
+                    self.boarding_stops.add(st.stop_id)
 
             for stop_id, items in self.departures_by_stop.items():
                 items.sort(key=lambda item: item[1])
                 self.departures_by_stop[stop_id] = items
+
+            # which vehicles stop where (tram, bus): one look per route, not per stop time
+            route_mode = {rid: _route_mode(rt) for rid, rt in self.route_types.items()}
+            for stop_id, items in self.departures_by_stop.items():
+                modes = self.stop_modes[stop_id]
+                for trip_id, _ in items:
+                    trip = self.trips.get(trip_id)
+                    if trip:
+                        modes.add(route_mode.get(trip["route_id"], "other"))
+                    if len(modes) >= 2:
+                        break
 
             for row in _iter_csv(archive, "calendar.txt"):
                 service_id = row.get("service_id")
@@ -660,6 +721,12 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
     )
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _fold(text: str) -> str:
+    """Lower case without accents (đ -> d), so "drzic" finds "Držićeva"."""
+    text = str(text or "").lower().replace("đ", "d")
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)).strip()
 
 
 def _route_mode(route_type: int | None) -> str:

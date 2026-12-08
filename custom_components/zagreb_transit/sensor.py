@@ -53,6 +53,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             ZagrebTransitOdDoSensor(coordinator),
             ZagrebTransitStationBoardSensor(coordinator),
             ZagrebTransitNearbyBoardSensor(coordinator),
+            ZagrebTransitVehiclesSensor(coordinator),
         ]
     )
 
@@ -295,4 +296,33 @@ class ZagrebTransitNearbyBoardSensor(ZagrebTransitBaseSensor):
             "stops_total": len(raw_stops),
             "departures_total": total_departures,
             "attributes_truncated": truncated,
+        }
+
+
+class ZagrebTransitVehiclesSensor(ZagrebTransitBaseSensor):
+    """Live positions of every ZET vehicle (for maps). State = number of vehicles."""
+
+    # ~200 vehicles every 15 s: far too big and too fast for the recorder.
+    _unrecorded_attributes = frozenset({"vehicles", "updated", "stops"})
+
+    def __init__(self, coordinator) -> None:
+        super().__init__(coordinator, "zagreb_transport_vehicles", "zagreb_transport_vehicles", "mdi:tram")
+        self._attr_native_unit_of_measurement = "vehicles"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, self.coordinator.vehicles_signal, self.async_write_ha_state)
+        )
+
+    @property
+    def native_value(self):
+        return len(self.coordinator.vehicles)
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "vehicles": self.coordinator.vehicles,
+            "updated": self.coordinator.vehicles_updated,
+            "stops": self.coordinator.vehicle_stops,
         }

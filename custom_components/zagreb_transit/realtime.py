@@ -18,7 +18,7 @@ except Exception:  # noqa: BLE001
 
 
 class RealtimeClient:
-    """Fetch and parse GTFS-RT trip updates."""
+    """Fetch and parse GTFS-RT trip updates and vehicle positions."""
 
     def __init__(self, session: ClientSession) -> None:
         self.session = session
@@ -29,6 +29,11 @@ class RealtimeClient:
             "trip_delays": {},
             "error": None,
         }
+        # Vehicle positions from the last good feed: [{id, trip_id, route_id, lat, lon, bearing, ts}]
+        self.vehicles: list[dict] = []
+        self.vehicles_timestamp: str | None = None
+        # trip_id -> (next stop_id, arrival unix time): ZET sends one stop_time_update per trip, the next stop
+        self.trip_next: dict[str, tuple[str, int | None]] = {}
 
     async def refresh(self) -> dict:
         """Refresh realtime data and return normalized structure."""
@@ -52,7 +57,13 @@ class RealtimeClient:
             trip_delays: dict[str, int] = {}
             last_ts = None
 
+            vehicles: list[dict] = []
+            trip_next: dict[str, tuple[str, int | None]] = {}
             for entity in message.entity:
+                if entity.HasField("vehicle"):
+                    vehicle = _parse_vehicle(entity.vehicle)
+                    if vehicle:
+                        vehicles.append(vehicle)
                 if not entity.HasField("trip_update"):
                     continue
                 trip = entity.trip_update.trip
@@ -62,6 +73,15 @@ class RealtimeClient:
 
                 delay = 0
                 updates = entity.trip_update.stop_time_update
+                for update in updates:
+                    if update.stop_id:
+                        when = None
+                        if update.HasField("arrival") and update.arrival.HasField("time"):
+                            when = int(update.arrival.time)
+                        elif update.HasField("departure") and update.departure.HasField("time"):
+                            when = int(update.departure.time)
+                        trip_next[trip_id] = (update.stop_id, when)
+                        break
                 for update in updates:
                     if update.HasField("departure") and update.departure.HasField("delay"):
                         delay = int(update.departure.delay)
@@ -88,6 +108,12 @@ class RealtimeClient:
                 "error": None,
             }
             self._last_success_utc = datetime.now(timezone.utc)
+            self.vehicles = vehicles
+            self.trip_next = trip_next
+            header_ts = int(message.header.timestamp) if message.header.HasField("timestamp") else None
+            self.vehicles_timestamp = (
+                datetime.fromtimestamp(header_ts, tz=timezone.utc).isoformat() if header_ts else last_iso
+            )
             return self.last_result
 
         except Exception as err:  # noqa: BLE001
@@ -106,3 +132,26 @@ class RealtimeClient:
                 "error": str(err),
             }
             return self.last_result
+
+
+def _parse_vehicle(vp) -> dict | None:
+    """Normalize one GTFS-RT VehiclePosition; None when it has no usable position."""
+    if not vp.HasField("position"):
+        return None
+    lat = float(vp.position.latitude)
+    lon = float(vp.position.longitude)
+    if not lat or not lon:
+        return None
+    vehicle_id = vp.vehicle.id if vp.HasField("vehicle") else ""
+    trip_id = vp.trip.trip_id if vp.HasField("trip") else ""
+    if not vehicle_id and not trip_id:
+        return None
+    return {
+        "id": vehicle_id or trip_id,
+        "trip_id": trip_id,
+        "route_id": vp.trip.route_id if vp.HasField("trip") else "",
+        "lat": lat,
+        "lon": lon,
+        "bearing": float(vp.position.bearing) if vp.position.HasField("bearing") else None,
+        "ts": int(vp.timestamp) if vp.HasField("timestamp") else None,
+    }

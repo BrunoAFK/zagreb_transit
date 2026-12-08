@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import logging
+import math
 import re
 
 from homeassistant.config_entries import ConfigEntry
@@ -11,6 +12,7 @@ from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -28,11 +30,13 @@ from .const import (
     CONF_NOTIFICATIONS_ENABLED,
     CONF_DEFAULT_WINDOW_MINUTES,
     CONF_REALTIME_INTERVAL,
+    CONF_VEHICLE_INTERVAL,
     CONF_STATIC_REFRESH_HOURS,
     CONF_UPDATE_INTERVAL,
     DEFAULT_NEARBY_RADIUS_METERS,
     DEFAULT_NOTIFICATIONS_ENABLED,
     DEFAULT_REALTIME_INTERVAL,
+    DEFAULT_VEHICLE_INTERVAL,
     DEFAULT_STATIC_REFRESH_HOURS,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_WINDOW_MINUTES,
@@ -56,7 +60,7 @@ from .const import (
     WATCH_TYPE_STATION_QUERY,
     WATCH_TYPES,
 )
-from .gtfs_index import GtfsIndex
+from .gtfs_index import GtfsIndex, _route_mode
 from .gtfs_store import FeedMeta, GtfsStore
 from .realtime import RealtimeClient
 
@@ -87,6 +91,12 @@ class ZagrebTransitCoordinator(DataUpdateCoordinator[dict]):
         self._last_realtime_refresh: datetime | None = None
         self._last_realtime_recovery_at: str | None = None
         self._realtime_backoff_multiplier = 1
+        self.vehicles: list[dict] = []
+        self.vehicles_updated: str | None = None
+        self._vehicle_track: dict[str, tuple[float, float, float | None]] = {}
+        self.vehicle_stops: list[dict] = []
+        self._stops_key: tuple | None = None
+        self._vehicle_tick_running = False
 
         self._state_store = Store(hass, STORE_VERSION, f"{DOMAIN}.state.{entry.entry_id}")
         self._watch_store = Store(hass, WATCH_STORE_VERSION, f"{DOMAIN}.watches.{entry.entry_id}")
@@ -123,6 +133,179 @@ class ZagrebTransitCoordinator(DataUpdateCoordinator[dict]):
         await self.async_refresh_static(force=True)
         await self.async_refresh_realtime(force=True)
         self.data = self._build_state()
+
+    @property
+    def vehicles_signal(self) -> str:
+        return f"{DOMAIN}_{self.entry.entry_id}_vehicles"
+
+    def async_start_vehicle_tracking(self) -> None:
+        """Poll vehicle positions on their own (faster) timer; 0 in options turns it off."""
+        interval = int(self.entry.options.get(CONF_VEHICLE_INTERVAL, DEFAULT_VEHICLE_INTERVAL))
+        if interval <= 0:
+            return
+        self._rebuild_vehicles()
+        self.entry.async_on_unload(
+            async_track_time_interval(
+                self.hass,
+                self._async_vehicle_tick,
+                timedelta(seconds=max(10, interval)),
+                name="zagreb_transit vehicle positions",
+                cancel_on_shutdown=True,
+            )
+        )
+
+    async def _async_vehicle_tick(self, _now=None) -> None:
+        if self._vehicle_tick_running:
+            return
+        interval = max(10, int(self.entry.options.get(CONF_VEHICLE_INTERVAL, DEFAULT_VEHICLE_INTERVAL)))
+        now = dt_util.now()
+        # Respect the realtime back-off while the feed is failing.
+        wait = interval * self._realtime_backoff_multiplier
+        if self._last_realtime_refresh and now - self._last_realtime_refresh < timedelta(seconds=wait - 1):
+            return
+        self._vehicle_tick_running = True
+        try:
+            await self.async_refresh_realtime(force=True)
+            self._rebuild_vehicles()
+        finally:
+            self._vehicle_tick_running = False
+        async_dispatcher_send(self.hass, self.vehicles_signal)
+
+    def _rebuild_vehicles(self) -> None:
+        """Turn raw positions into map rows: line, mode, headsign, delay and a heading from the last fix."""
+        index = self.index
+        delays = self.realtime.last_result.get("trip_delays", {})
+        track = self._vehicle_track
+        seen: dict[str, tuple[float, float, float | None]] = {}
+        rows: list[dict] = []
+        for raw in self.realtime.vehicles:
+            trip = index.trips.get(raw["trip_id"], {}) if index else {}
+            route_id = raw["route_id"] or trip.get("route_id", "")
+            label = index.routes.get(route_id, route_id) if index else route_id
+            mode = _route_mode(index.route_types.get(route_id)) if index else "other"
+            lat, lon = raw["lat"], raw["lon"]
+            bearing = raw.get("bearing")
+            prev = track.get(raw["id"])
+            if bearing is None and prev:
+                bearing = prev[2]
+                if _distance_m(prev[0], prev[1], lat, lon) >= 8:
+                    bearing = _bearing_deg(prev[0], prev[1], lat, lon)
+            seen[raw["id"]] = (lat, lon, bearing)
+            delay = delays.get(raw["trip_id"])
+            nxt = self.realtime.trip_next.get(raw["trip_id"])
+            next_name = index.stops.get(nxt[0], "") if (index and nxt) else ""
+            rows.append(
+                {
+                    "id": raw["id"],
+                    "l": _extract_line_code(label) if label else "?",
+                    "m": {"tram": "t", "bus": "b"}.get(mode, "o"),
+                    "h": trip.get("trip_headsign", ""),
+                    "la": round(lat, 5),
+                    "lo": round(lon, 5),
+                    "b": round(bearing) if bearing is not None else None,
+                    "d": round(delay / 60) if isinstance(delay, (int, float)) else None,
+                    "ts": raw.get("ts"),
+                    "n": next_name,
+                    "tr": raw["trip_id"],
+                    "nt": nxt[1] if nxt else None,
+                }
+            )
+        self._vehicle_track = seen
+        self.vehicles = rows
+        self.vehicles_updated = self.realtime.vehicles_timestamp
+        self.vehicle_stops = self._stops_near_people()
+
+    def _stops_near_people(self, radius_m: float = 1500.0) -> list[dict]:
+        """Stops within radius of home and of every person (for the map); same list while nobody moved."""
+        index = self.index
+        if not index:
+            return []
+        points: list[tuple[float, float]] = []
+        for st in [self.hass.states.get("zone.home"), *self.hass.states.async_all("person")]:
+            if not st:
+                continue
+            lat, lon = st.attributes.get("latitude"), st.attributes.get("longitude")
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                points.append((round(lat, 3), round(lon, 3)))
+        key = tuple(sorted(set(points)))
+        if key == self._stops_key:
+            return self.vehicle_stops
+        self._stops_key = key
+        out: list[dict] = []
+        for stop_id, (lat, lon) in index.stop_coords.items():
+            if stop_id not in index.boarding_stops:
+                continue  # arrival-only platforms: nobody boards there
+            if any(_distance_m(p[0], p[1], lat, lon) <= radius_m for p in key):
+                out.append({"id": stop_id, "n": index.stops.get(stop_id, ""), "la": round(lat, 5), "lo": round(lon, 5), "m": index.stop_mode(stop_id)})
+        return out
+
+    async def svc_departures(
+        self,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        radius: int = 400,
+        stop: str | None = None,
+        window_minutes: int = 60,
+        max_stops: int = 4,
+        limit_per_stop: int = 12,
+    ) -> dict:
+        """Departures for a place (latitude/longitude + radius) or for a stop by name; for cards."""
+        index = self.index
+        if not index:
+            return {"error": "index not ready", "stops": []}
+        now_local = dt_util.now().replace(tzinfo=None)
+        delays = self.realtime.last_result.get("trip_delays", {})
+        if stop:
+            platforms = [(sid, None) for sid in index.stop_ids_for_name(stop)]
+        elif latitude is not None and longitude is not None:
+            # nearest stop NAMES (a big stop has many platforms), with all their platforms in the radius
+            names: list[str] = []
+            platforms = []
+            for sid, distance in index.stops_near(float(latitude), float(longitude), float(radius)):
+                name = index.stops.get(sid, "")
+                if name not in names:
+                    if len(names) >= max(1, int(max_stops)):
+                        continue
+                    names.append(name)
+                platforms.append((sid, distance))
+        else:
+            return {"error": "give stop or latitude/longitude", "stops": []}
+        rows: list[dict] = []
+        for sid, distance in platforms:
+            label = index._stop_label(sid)
+            deps = []
+            for dep in index.station_direction_board(
+                now_local=now_local,
+                station_label=label,
+                direction_label="All",
+                board_route_label="All",
+                window_minutes=int(window_minutes),
+                delay_by_trip=delays,
+            ):
+                minutes = _minutes_until(now_local, dep.get("rt"))
+                if minutes is None:
+                    continue
+                deps.append({**dep, "line": _extract_line_code(dep.get("route", "")), "minutes": minutes})
+            lat, lon = index.stop_coords.get(sid, (None, None))
+            rows.append(
+                {
+                    "stop": label,
+                    "id": sid,
+                    "n": index.stops.get(sid, ""),
+                    "distance_meters": round(distance, 1) if distance is not None else None,
+                    "la": lat,
+                    "lo": lon,
+                    "m": index.stop_mode(sid),
+                    "departures": deps[: max(1, int(limit_per_stop))],
+                }
+            )
+        return {"stops": rows, "radius": radius, "realtime": self.realtime.last_result.get("status", "stale")}
+
+    async def svc_search_stops(self, query: str = "", limit: int = 10) -> dict:
+        """Stop names matching the query (accents ignored)."""
+        if not self.index:
+            return {"stops": []}
+        return {"stops": self.index.search_stop_names(query, int(limit))}
 
     @property
     def watches_changed_signal(self) -> str:
@@ -1180,3 +1363,19 @@ def _clamp_int(value, default: int, min_value: int, max_value: int) -> int:
     except (TypeError, ValueError):
         out = default
     return max(min_value, min(max_value, out))
+
+
+def _distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    k = math.pi / 180.0
+    x = (lon2 - lon1) * k * math.cos((lat1 + lat2) * k / 2.0)
+    y = (lat2 - lat1) * k
+    return 6371000.0 * math.hypot(x, y)
+
+
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compass heading from the first fix to the second, 0 = north, clockwise."""
+    k = math.pi / 180.0
+    p1, p2, dl = lat1 * k, lat2 * k, (lon2 - lon1) * k
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0

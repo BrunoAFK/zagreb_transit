@@ -25,6 +25,7 @@
         "data": {
           "update_interval": "Interval koordinatora (sekunde)",
           "realtime_interval": "Interval realtime osvježavanja (sekunde)",
+          "vehicle_interval": "Osvježavanje položaja vozila (sekunde, 0 = isključeno)",
           "static_refresh_hours": "Interval static feed osvježavanja (sati)",
           "default_window_minutes": "Zadani vremenski prozor prikaza (min)",
           "notifications_enabled": "Uključi trajne obavijesti"

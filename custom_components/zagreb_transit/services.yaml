@@ -104,3 +104,44 @@ duplicate_watch:
       description: Suffix appended to duplicated watch name.
       required: false
       example: Copy
+
+departures:
+  name: Departures
+  description: Departures for a place (latitude, longitude, radius) or for one stop by name. Returns data; for dashboard cards.
+  fields:
+    latitude:
+      name: Latitude
+      example: 45.7745
+    longitude:
+      name: Longitude
+      example: 16.0013
+    radius:
+      name: Radius
+      description: Metres around the place (50-1500).
+      example: 400
+    stop:
+      name: Stop
+      description: Exact stop name (accents ignored), instead of a place.
+      example: Utrina
+    window_minutes:
+      name: Window
+      example: 60
+    max_stops:
+      name: Max stops
+      description: Nearest stop names (each with all its platforms).
+      example: 4
+    limit_per_stop:
+      name: Departures per platform
+      example: 12
+
+search_stops:
+  name: Search stops
+  description: Stop names containing the text (accents ignored). Returns data.
+  fields:
+    query:
+      name: Text
+      required: true
+      example: drzic
+    limit:
+      name: Limit
+      example: 10

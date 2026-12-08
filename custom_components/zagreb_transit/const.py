@@ -6,7 +6,7 @@ DOMAIN = "zagreb_transit"
 PLATFORMS = ["sensor", "select", "number"]
 
 NAME = "Zagreb Transit"
-VERSION = "0.2.0"
+VERSION = "0.5.0"
 
 STATIC_GTFS_URL = "https://www.zet.hr/gtfs-scheduled/latest"
 REALTIME_GTFS_URL = "https://www.zet.hr/gtfs-rt-protobuf"
@@ -15,12 +15,14 @@ GTFS_PORTAL_URL = "https://www.zet.hr/odredbe/datoteke-u-gtfs-formatu/669"
 
 CONF_UPDATE_INTERVAL = "update_interval"
 CONF_REALTIME_INTERVAL = "realtime_interval"
+CONF_VEHICLE_INTERVAL = "vehicle_interval"
 CONF_STATIC_REFRESH_HOURS = "static_refresh_hours"
 CONF_DEFAULT_WINDOW_MINUTES = "default_window_minutes"
 CONF_NOTIFICATIONS_ENABLED = "notifications_enabled"
 
 DEFAULT_UPDATE_INTERVAL = 60
 DEFAULT_REALTIME_INTERVAL = 60
+DEFAULT_VEHICLE_INTERVAL = 10  # ZET refreshes positions about every 10 s; 0 turns vehicle tracking off
 DEFAULT_STATIC_REFRESH_HOURS = 6
 DEFAULT_WINDOW_MINUTES = 30
 DEFAULT_NEARBY_RADIUS_METERS = 50
@@ -52,6 +54,8 @@ SERVICE_ADD_WATCH = "add_watch"
 SERVICE_UPDATE_WATCH = "update_watch"
 SERVICE_REMOVE_WATCH = "remove_watch"
 SERVICE_DUPLICATE_WATCH = "duplicate_watch"
+SERVICE_DEPARTURES = "departures"
+SERVICE_SEARCH_STOPS = "search_stops"
 
 ATTR_FEED_VERSION = "feed_version"
 ATTR_FEED_VALID_FROM = "feed_valid_from"
