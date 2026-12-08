@@ -6,6 +6,7 @@ import logging
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.helpers import config_validation as cv
 
@@ -171,6 +172,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up config entry."""
     coordinator = ZagrebTransitCoordinator(hass, entry)
     await coordinator.async_initialize()
+    if coordinator.static_load_failed:
+        # Retried by Home Assistant with backoff instead of a permanent setup error.
+        raise ConfigEntryNotReady(coordinator.error_message)
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator

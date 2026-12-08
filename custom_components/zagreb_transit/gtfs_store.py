@@ -43,11 +43,61 @@ def _parse_date(value: str | None) -> date | None:
         return None
 
 
-def _meta_rank(meta: "FeedMeta") -> tuple[int, date]:
-    """Rank feed recency. Higher is newer."""
+_WEEKDAY_COLS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _read_member(archive: zipfile.ZipFile, filename: str) -> str | None:
+    target = next(
+        (n for n in archive.namelist() if n.lower() == filename or n.lower().endswith("/" + filename)),
+        None,
+    )
+    if not target:
+        return None
+    with archive.open(target) as handle:
+        return handle.read().decode("utf-8-sig", errors="replace")
+
+
+def _feed_has_service(payload: bytes, day: date) -> bool:
+    """True when calendar.txt / calendar_dates.txt run at least one service on ``day``.
+
+    Same rules as GtfsIndex._active_services_for_day, but reads only the two calendar files.
+    ZET published a feed on 2026-12-08 whose calendar has no running days and whose
+    calendar_dates.txt is empty, so a date-valid feed can still have no departures at all.
+    """
+    key = day.strftime("%Y%m%d")
+    col = _WEEKDAY_COLS[day.weekday()]
+    services: set[str] = set()
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        cal = _read_member(archive, "calendar.txt")
+        for row in csv.DictReader(io.StringIO(cal or "")):
+            start = _parse_date(row.get("start_date"))
+            end = _parse_date(row.get("end_date"))
+            if (start and day < start) or (end and day > end):
+                continue
+            if (row.get(col) or "").strip() == "1":
+                services.add(row.get("service_id") or "")
+        dates = _read_member(archive, "calendar_dates.txt")
+        for row in csv.DictReader(io.StringIO(dates or "")):
+            if (row.get("date") or "").strip() != key:
+                continue
+            if (row.get("exception_type") or "").strip() == "1":
+                services.add(row.get("service_id") or "")
+            elif (row.get("exception_type") or "").strip() == "2":
+                services.discard(row.get("service_id") or "")
+    services.discard("")
+    return bool(services)
+
+
+def _meta_rank(meta: "FeedMeta") -> tuple[date, int, str]:
+    """Rank feed recency. Higher is newer.
+
+    The start date comes first: ZET's feed_version is not always increasing
+    (the feed published 2026-12-08 says 000384 after 000398), so a version
+    number alone can rank a brand-new feed as the oldest one.
+    """
     version_rank = int(meta.version) if meta.version.isdigit() else -1
     start_rank = meta.start_date or date.min
-    return (version_rank, start_rank)
+    return (start_rank, version_rank, meta.downloaded_at or "")
 
 
 @dataclass(slots=True)
@@ -151,7 +201,6 @@ class GtfsStore:
 
         meta_json = json.dumps(meta.to_dict(), indent=2)
         await self.hass.async_add_executor_job(meta_path.write_text, meta_json, "utf-8")
-        await self.prune_old_feeds(keep_versions=MAX_CACHED_FEEDS)
         return meta
 
     async def refresh_from_url(self, feed_url: str, source: str) -> FeedMeta:
@@ -185,7 +234,6 @@ class GtfsStore:
 
         meta_json = json.dumps(meta.to_dict(), indent=2)
         await self.hass.async_add_executor_job(meta_path.write_text, meta_json, "utf-8")
-        await self.prune_old_feeds(keep_versions=MAX_CACHED_FEEDS)
         return meta
 
     async def refresh_previous_from_listing(self, today: date) -> FeedMeta | None:
@@ -299,12 +347,44 @@ class GtfsStore:
             try:
                 text = await self.hass.async_add_executor_job(meta_file.read_text, "utf-8")
                 raw = json.loads(text)
-                feeds.append(FeedMeta.from_dict(raw))
+                meta = FeedMeta.from_dict(raw)
+                zip_path = Path(meta.file_path) if meta.file_path else meta_file.with_suffix(".zip")
+                if not await self.hass.async_add_executor_job(zip_path.exists):
+                    _LOGGER.warning("Cached feed %s has no zip, ignoring it", meta.version)
+                    continue
+                feeds.append(meta)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Failed loading feed meta %s: %s", meta_file, err)
 
         feeds.sort(key=_meta_rank, reverse=True)
         return feeds
+
+    async def has_service_on(self, meta: FeedMeta, day: date) -> bool:
+        """Check that the cached feed actually runs something on ``day``."""
+        try:
+            payload = await self.load_feed_bytes(meta)
+            return await self.hass.async_add_executor_job(_feed_has_service, payload, day)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Could not check service days of feed %s: %s", meta.version, err)
+            return False
+
+    async def _drop_cached(self, meta: FeedMeta) -> None:
+        zip_path = Path(meta.file_path)
+        for path in (zip_path, zip_path.with_suffix(".json")):
+            try:
+                if await self.hass.async_add_executor_job(path.exists):
+                    await self.hass.async_add_executor_job(path.unlink)
+            except OSError as err:
+                _LOGGER.warning("Failed removing broken feed file %s: %s", path, err)
+
+    async def _cached_with_service(self, today: date, exclude: str | None = None) -> FeedMeta | None:
+        """Newest cached feed that is date-valid and has service today."""
+        for item in await self.list_cached_feeds():
+            if item.version == exclude or not item.is_valid_for(today):
+                continue
+            if await self.has_service_on(item, today):
+                return item
+        return None
 
     async def get_active_feed(self, today: date, latest_meta: FeedMeta | None) -> tuple[FeedMeta | None, str, str]:
         """Select active feed for today."""
@@ -319,14 +399,31 @@ class GtfsStore:
                 "selected_strategy": "none",
                 "listing_attempts": 0,
                 "version_attempts": 0,
+                "latest_no_service": False,
             }
         )
         if latest_meta and latest_meta.is_valid_for(today):
-            self.debug["selected_strategy"] = "latest"
-            await self._save_state({"active_version": latest_meta.version, "status": "ok"})
-            return latest_meta, "latest", "ok"
+            if await self.has_service_on(latest_meta, today):
+                self.debug["selected_strategy"] = "latest"
+                await self._save_state({"active_version": latest_meta.version, "status": "ok"})
+                return latest_meta, "latest", "ok"
+            # Date-valid but no service today: a broken publish. Its version number is not
+            # trustworthy either, so use the cache instead of downloading "older" versions.
+            _LOGGER.warning(
+                "Latest GTFS feed %s has no service on %s (broken calendar), using a cached feed",
+                latest_meta.version,
+                today.isoformat(),
+            )
+            self.debug["latest_no_service"] = True
+            # Drop it, so a corrected publish that keeps the same (stale) version is downloaded again.
+            await self._drop_cached(latest_meta)
+            cached_ok = await self._cached_with_service(today, exclude=latest_meta.version)
+            if cached_ok:
+                self.debug["selected_strategy"] = "fallback_local"
+                await self._save_state({"active_version": cached_ok.version, "status": "fallback_local"})
+                return cached_ok, "fallback_local", "ok"
 
-        if latest_meta:
+        if latest_meta and not self.debug["latest_no_service"]:
             _LOGGER.warning(
                 "Latest GTFS feed is not valid for today (%s). latest=%s range=%s",
                 today.isoformat(),
@@ -336,8 +433,9 @@ class GtfsStore:
         else:
             _LOGGER.warning("Latest GTFS feed unavailable, trying listing fallback")
 
-        # Strategy 1: derive previous feed from latest numeric version.
-        if latest_meta:
+        # Strategy 1: derive previous feed from latest numeric version
+        # (not when the latest feed is a broken publish: its version number means nothing).
+        if latest_meta and not self.debug["latest_no_service"]:
             previous_by_version = await self.refresh_previous_from_version(latest_meta.version, today)
             if previous_by_version:
                 await self._save_state({"active_version": previous_by_version.version, "status": "version_previous"})
@@ -350,9 +448,8 @@ class GtfsStore:
             return previous_meta, "listing_previous", "ok"
 
         cached = await self.list_cached_feeds()
-        valid = [item for item in cached if item.is_valid_for(today)]
-        if valid:
-            selected = valid[0]
+        selected = await self._cached_with_service(today)
+        if selected:
             self.debug["selected_strategy"] = "fallback_local"
             await self._save_state({"active_version": selected.version, "status": "fallback_local"})
             return selected, "fallback_local", "ok"
@@ -382,10 +479,22 @@ class GtfsStore:
             await self._save_state({"active_version": selected.version, "status": "forced"})
         return selected
 
-    async def prune_old_feeds(self, keep_versions: int = MAX_CACHED_FEEDS) -> None:
-        """Delete old cached GTFS feed files and metadata."""
+    async def prune_old_feeds(
+        self, keep_versions: int = MAX_CACHED_FEEDS, protect: set[str] | None = None
+    ) -> None:
+        """Delete old cached GTFS feed files and metadata.
+
+        Versions in ``protect`` and the active version from state.json are never
+        deleted, whatever their rank.
+        """
+        keep = set(protect or ())
+        active = (await self._load_state()).get("active_version")
+        if active:
+            keep.add(active)
         cached = await self.list_cached_feeds()
         for meta in cached[max(1, keep_versions):]:
+            if meta.version in keep:
+                continue
             zip_path = Path(meta.file_path)
             meta_path = zip_path.with_suffix(".json")
             try:
@@ -430,6 +539,9 @@ class GtfsStore:
 
     async def _load_cached_meta_if_present(self, zip_path: Path, meta_path: Path) -> FeedMeta | None:
         if not await self.hass.async_add_executor_job(zip_path.exists):
+            # A meta file without its zip is stale; drop it so the feed is re-downloaded cleanly.
+            if await self.hass.async_add_executor_job(meta_path.exists):
+                await self.hass.async_add_executor_job(meta_path.unlink)
             return None
         if not await self.hass.async_add_executor_job(meta_path.exists):
             return None

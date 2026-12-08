@@ -86,6 +86,7 @@ class ZagrebTransitCoordinator(DataUpdateCoordinator[dict]):
         self.feed_source = "none"
         self.integration_status = "degraded"
         self.error_message: str | None = None
+        self.static_load_failed = False
 
         self._last_static_refresh: datetime | None = None
         self._last_realtime_refresh: datetime | None = None
@@ -479,11 +480,20 @@ class ZagrebTransitCoordinator(DataUpdateCoordinator[dict]):
             self.error_message = "No valid GTFS feed available"
             return
 
+        try:
+            payload = await self.gtfs_store.load_feed_bytes(selected)
+        except OSError as err:
+            # Keep the previous feed and index (if any); setup turns this into a retry.
+            _LOGGER.error("Selected GTFS feed %s could not be read: %s", selected.version, err)
+            self.error_message = f"GTFS feed {selected.version} could not be read: {err}"
+            self.static_load_failed = True
+            return
         self.active_feed = selected
-        payload = await self.gtfs_store.load_feed_bytes(selected)
         self.index = GtfsIndex(payload)
         self.error_message = None
+        self.static_load_failed = False
         self._last_static_refresh = now
+        await self.gtfs_store.prune_old_feeds(protect={selected.version})
         self._sync_integration_status(now.date())
         self._apply_default_selection()
 
