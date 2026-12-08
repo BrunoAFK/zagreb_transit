@@ -55,6 +55,9 @@ class GtfsIndex:
         self.calendar: dict[str, dict[str, str]] = {}
         self.calendar_dates: dict[str, list[tuple[str, str]]] = defaultdict(list)
         self._active_services_cache: dict = {}
+        # "rest of trip_id" (after the "<agency>_<service>_" prefix) -> static trip_ids, built on first use
+        self._trip_alias: dict[str, list[str]] | None = None
+        self._alias_cache: dict[tuple[str, object], str] = {}
 
         self._load(zip_payload)
 
@@ -534,6 +537,80 @@ class GtfsIndex:
 
     def _time_for_service_day(self, service_day, value_secs: int) -> datetime:
         return datetime.combine(service_day, datetime.min.time()) + timedelta(seconds=value_secs)
+
+    def resolve_trip_alias(
+        self,
+        trip_id: str,
+        day,
+        route_id: str = "",
+        next_stop: str | None = None,
+        next_secs: int | None = None,
+    ) -> str:
+        """Map a live trip_id that is not in this feed onto the same trip in this feed.
+
+        Used when the live feed runs on a newer timetable than the one in use (e.g. after
+        falling back from a broken publish). ZET's trip_ids look like
+        0_<service>_<block>_<route>_<n>:
+        1. same id apart from the service part, preferring a service that runs on ``day``
+           (or the day before, for trips after midnight);
+        2. otherwise the trip of the same route that is scheduled at the live next stop
+           closest to the live time there (``next_secs``: seconds after local midnight of
+           ``day``), within 10 minutes.
+        Unknown ids are returned unchanged. Matches are cached per (trip_id, day).
+        """
+        if trip_id in self.trips:
+            return trip_id
+        key = (trip_id, day)
+        hit = self._alias_cache.get(key)
+        if hit is not None:
+            return hit
+        if self._trip_alias is None:
+            alias: dict[str, list[str]] = defaultdict(list)
+            for tid in self.trips:
+                parts = tid.split("_", 2)
+                if len(parts) == 3:
+                    alias[parts[2]].append(tid)
+            self._trip_alias = dict(alias)
+
+        days = ((day, 0), (day - timedelta(days=1), 86400))
+        result = None
+        parts = trip_id.split("_", 2)
+        candidates = self._trip_alias.get(parts[2], []) if len(parts) == 3 else []
+        if len(candidates) == 1:
+            result = candidates[0]
+        elif candidates:
+            for check_day, _ in days:
+                active = self._active_services_for_day(check_day)
+                result = next((t for t in candidates if self.trips[t].get("service_id") in active), None)
+                if result:
+                    break
+            result = result or candidates[0]
+
+        if result is None and next_stop and next_secs is not None:
+            if not route_id and len(parts) == 3:
+                bits = parts[2].split("_")
+                route_id = bits[1] if len(bits) >= 2 else ""
+            best = None
+            for check_day, offset in days:
+                active = self._active_services_for_day(check_day)
+                target = next_secs + offset
+                for tid, secs in self.departures_by_stop.get(next_stop, []):
+                    gap = abs(secs - target)
+                    if gap > 600 or (best and gap >= best[0]):
+                        continue
+                    trip = self.trips.get(tid, {})
+                    if trip.get("route_id") != route_id or trip.get("service_id") not in active:
+                        continue
+                    best = (gap, tid)
+            if best:
+                result = best[1]
+
+        if result is None:
+            return trip_id  # not cached: a later call may bring a next stop and time
+        if len(self._alias_cache) > 5000:
+            self._alias_cache.clear()
+        self._alias_cache[key] = result
+        return result
 
     def _active_services_for_day(self, day) -> set[str]:
         cached = self._active_services_cache.get(day)

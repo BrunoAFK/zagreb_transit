@@ -81,6 +81,7 @@ class ZagrebTransitCoordinator(DataUpdateCoordinator[dict]):
         self.session = async_get_clientsession(hass)
         self.gtfs_store = GtfsStore(hass, self.session)
         self.realtime = RealtimeClient(self.session)
+        self.realtime.resolve_trip = self._resolve_trip
         self.index: GtfsIndex | None = None
         self.active_feed: FeedMeta | None = None
         self.feed_source = "none"
@@ -496,6 +497,18 @@ class ZagrebTransitCoordinator(DataUpdateCoordinator[dict]):
         await self.gtfs_store.prune_old_feeds(protect={selected.version})
         self._sync_integration_status(now.date())
         self._apply_default_selection()
+
+    def _resolve_trip(self, trip_id: str, route_id: str = "", stop_id: str | None = None, when: int | None = None) -> str:
+        """Live trip_id -> trip_id of the static feed in use (see GtfsIndex.resolve_trip_alias)."""
+        index = self.index
+        if not index or not trip_id or trip_id in index.trips:
+            return trip_id
+        now = dt_util.now()
+        secs = None
+        if when:
+            at = dt_util.as_local(dt_util.utc_from_timestamp(when))
+            secs = (at.date() - now.date()).days * 86400 + at.hour * 3600 + at.minute * 60 + at.second
+        return index.resolve_trip_alias(trip_id, now.date(), route_id, stop_id, secs)
 
     async def async_refresh_realtime(self, force: bool = False) -> None:
         now = dt_util.now()

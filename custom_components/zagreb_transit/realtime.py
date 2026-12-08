@@ -34,6 +34,8 @@ class RealtimeClient:
         self.vehicles_timestamp: str | None = None
         # trip_id -> (next stop_id, arrival unix time): ZET sends one stop_time_update per trip, the next stop
         self.trip_next: dict[str, tuple[str, int | None]] = {}
+        # Set by the coordinator: maps a live trip_id onto the static feed in use (identity if None)
+        self.resolve_trip = None
 
     async def refresh(self) -> dict:
         """Refresh realtime data and return normalized structure."""
@@ -56,6 +58,7 @@ class RealtimeClient:
 
             trip_delays: dict[str, int] = {}
             last_ts = None
+            route_of: dict[str, str] = {}
 
             vehicles: list[dict] = []
             trip_next: dict[str, tuple[str, int | None]] = {}
@@ -70,6 +73,8 @@ class RealtimeClient:
                 trip_id = trip.trip_id
                 if not trip_id:
                     continue
+                if trip.route_id:
+                    route_of[trip_id] = trip.route_id
 
                 delay = 0
                 updates = entity.trip_update.stop_time_update
@@ -95,6 +100,22 @@ class RealtimeClient:
                     last_ts = max(last_ts or ts, ts)
 
                 trip_delays[trip_id] = delay
+
+            if self.resolve_trip:
+                # map live trip_ids onto the static feed in use (identity when they match)
+                for vehicle in vehicles:
+                    if vehicle["trip_id"] and vehicle["route_id"]:
+                        route_of.setdefault(vehicle["trip_id"], vehicle["route_id"])
+                live_ids = set(trip_delays) | set(trip_next) | {v["trip_id"] for v in vehicles if v["trip_id"]}
+                mapping = {}
+                for live in live_ids:
+                    nxt = trip_next.get(live) or (None, None)
+                    mapping[live] = self.resolve_trip(live, route_of.get(live, ""), nxt[0], nxt[1])
+                trip_delays = {mapping[k]: v for k, v in trip_delays.items()}
+                trip_next = {mapping[k]: v for k, v in trip_next.items()}
+                for vehicle in vehicles:
+                    if vehicle["trip_id"]:
+                        vehicle["trip_id"] = mapping[vehicle["trip_id"]]
 
             last_iso = (
                 datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat()
